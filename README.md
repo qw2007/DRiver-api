@@ -32,6 +32,20 @@ curl -X POST http://127.0.0.1:8000/v1/tools/execute -H "Content-Type: applicatio
      -d '{"tool":"echo","arguments":{"message":"hi","times":2}}'
 ```
 
+### 构建 PhoNote Windows 后端
+
+PhoNote 的 sidecar 使用本仓库声明的 `build` 可选依赖。安装后，从 PhoNote 仓库执行其构建脚本，并让 `PHONOTE_PLATFORM` 指向本仓库的根目录：
+
+```powershell
+.venv\Scripts\python -m pip install -e ".[build]"
+$env:PHONOTE_PLATFORM = (Get-Location).Path
+powershell -NoProfile -ExecutionPolicy Bypass -File ..\PhoNote\scripts\build-backend.ps1
+```
+
+PhoNote 的锁定清单会在 PyInstaller 启动前检查本仓库的远端、commit、平台版本和 `pho_note` 插件版本。
+构建成功后会在 PhoNote 的 `backend/bin/phonote-backend.build.json` 写入来源 commit、版本和 UTC 构建时间，随后由桌面打包流程一并携带。
+默认构建拒绝 dirty checkout。仅本地临时验证未提交改动时才传 `-AllowDirty`。
+
 检查：
 
 ```bash
