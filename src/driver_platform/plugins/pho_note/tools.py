@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from driver_platform.errors import InvalidArgumentsError
+from driver_platform.errors import InvalidArgumentsError, NoteChangedError
 from driver_platform.plugins.pho_note.ai import NoteAI, apply_edits, parse_reply
 from driver_platform.plugins.pho_note.store import Store
 from driver_platform.plugins.pho_note.sync import SyncConfig
@@ -153,14 +153,23 @@ class NoteExportInput(BaseModel):
     note_id: str = Field(min_length=1, description="笔记节点 id")
 
 
+class ContextSelection(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    text: str = Field(max_length=100_000)
+    capture_ids: list[str] = Field(max_length=6)
+
+
 class NoteSummarizeInput(BaseModel):
     note_id: str = Field(min_length=1, description="笔记节点 id")
     instruction: str = Field(default="", description="额外要求；留空表示「整理成结构化要点」")
+    context: ContextSelection | None = None
 
 
 class NoteChatInput(BaseModel):
     note_id: str = Field(min_length=1, description="笔记节点 id")
     message: str = Field(min_length=1, max_length=4000, description="想问或想让 AI 改什么")
+    context: ContextSelection | None = None
 
 
 class NoteMessagesInput(BaseModel):
@@ -238,16 +247,32 @@ def _add_capture(store: Store) -> Callable[[NoteAddCaptureInput], Any]:
     return run
 
 
-def _note_with_images(
-    store: Store, ai: NoteAI, note_id: str
-) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
-    """取笔记 + 要发给模型的图片字节（张数由 ``DRIVER_NOTES_LLM_MAX_IMAGES`` 控制）。"""
-
+def selected_note(store: Store, note_id: str, context: ContextSelection) -> dict[str, Any]:
     note = store.get_note(note_id)
-    images: list[tuple[str, bytes]] = []
-    for image in (note.get("images") or [])[: ai.config.max_images]:
-        images.append(store.media_bytes(image["capture_id"]))
-    return note, images
+    images = {image["capture_id"]: image for image in note["images"]}
+    if len(set(context.capture_ids)) != len(context.capture_ids):
+        raise InvalidArgumentsError("截图选择中含有重复项")
+    if any(capture_id not in images for capture_id in context.capture_ids):
+        raise InvalidArgumentsError("所选截图已不属于当前笔记，请刷新后重试")
+    return {
+        "id": note_id,
+        "name": "所选笔记片段",
+        "body_md": context.text,
+        "images": [images[capture_id] for capture_id in context.capture_ids],
+    }
+
+
+def _note_with_images(
+    store: Store, ai: NoteAI, note_id: str, context: ContextSelection | None
+) -> tuple[dict[str, Any], list[tuple[str, bytes]]]:
+    note = store.get_note(note_id) if context is None else selected_note(store, note_id, context)
+    if ai.mode == "manual":
+        return note, []
+    if context and len(context.capture_ids) > ai.config.max_images:
+        raise InvalidArgumentsError(f"当前模型每次最多发送 {ai.config.max_images} 张截图")
+    return note, [
+        store.media_bytes(image["capture_id"]) for image in note["images"][: ai.config.max_images]
+    ]
 
 
 def _apply(reply: str, note: dict[str, Any]) -> dict[str, Any]:
@@ -402,13 +427,13 @@ def build_tools(store: Store, ai: NoteAI, sync: SyncConfig | None = None) -> lis
             "note_summarize",
             "让 AI 读笔记正文与截图，生成总结与增量修订建议（manual 模式返回上下文包）",
             NoteSummarizeInput,
-            lambda a: run_summarize(store, ai, a.note_id, a.instruction),
+            lambda a: run_summarize(store, ai, a.note_id, a.instruction, a.context),
         ),
         tool(
             "note_chat",
             "就这篇笔记与 AI 对话：带上最近十条历史，回复会记进讨论区",
             NoteChatInput,
-            lambda a: run_chat(store, ai, a.note_id, a.message),
+            lambda a: run_chat(store, ai, a.note_id, a.message, a.context),
         ),
         tool(
             "note_messages",
@@ -461,8 +486,14 @@ def build_tools(store: Store, ai: NoteAI, sync: SyncConfig | None = None) -> lis
 _DEFAULT_INSTRUCTION = "把这篇笔记（连同截图里的板书）整理成结构化要点。"
 
 
-async def run_summarize(store: Store, ai: NoteAI, note_id: str, instruction: str) -> dict[str, Any]:
-    note, images = _note_with_images(store, ai, note_id)
+async def run_summarize(
+    store: Store,
+    ai: NoteAI,
+    note_id: str,
+    instruction: str,
+    context: ContextSelection | None = None,
+) -> dict[str, Any]:
+    note, images = _note_with_images(store, ai, note_id, context)
     prompt = instruction.strip() or _DEFAULT_INSTRUCTION
     outcome = await ai.act(
         note=note,
@@ -477,14 +508,13 @@ async def run_summarize(store: Store, ai: NoteAI, note_id: str, instruction: str
     return outcome
 
 
-async def run_chat(store: Store, ai: NoteAI, note_id: str, message: str) -> dict[str, Any]:
-    note, images = _note_with_images(store, ai, note_id)
+async def run_chat(
+    store: Store, ai: NoteAI, note_id: str, message: str, context: ContextSelection | None = None
+) -> dict[str, Any]:
+    note, images = _note_with_images(store, ai, note_id, context)
     # 先把提问落库：模型不可用时这句也算数，用户回头能看到自己问过什么。
     store.add_message(note["id"], role="user", body=message)
-    history = [
-        {"role": item["role"], "content": item["body"]}
-        for item in store.list_messages(note["id"], limit=10)
-    ]
+    history = store.list_messages(note_id, limit=10) if context is None else []
     outcome = await ai.act(
         note=note,
         annotations=note.get("annotations") or [],
@@ -498,8 +528,12 @@ async def run_chat(store: Store, ai: NoteAI, note_id: str, message: str) -> dict
     return outcome
 
 
-def run_patch(store: Store, note_id: str, find: str, replace: str) -> dict[str, Any]:
+def run_patch(
+    store: Store, note_id: str, find: str, replace: str, expected_body_md: str | None = None
+) -> dict[str, Any]:
     note = store.get_note(note_id)
+    if expected_body_md is not None and note["body_md"] != expected_body_md:
+        raise NoteChangedError("正文已变更，请重新打开笔记再确认修改")
     body, applied, skipped = apply_edits(note["body_md"], [{"find": find, "replace": replace}])
     if not applied:
         # 没套上就别写库：免得白存一个「内容没变」的版本。
@@ -510,7 +544,9 @@ def run_patch(store: Store, note_id: str, find: str, replace: str) -> dict[str, 
             "skipped": skipped,
             "changed": False,
         }
-    updated = store.update_note(note["id"], body_md=body, reason="ai-patch")
+    updated = store.update_note(
+        note["id"], body_md=body, reason="ai-patch", expected_body_md=note["body_md"]
+    )
     return {
         "note_id": note["id"],
         "body_md": updated["body_md"],

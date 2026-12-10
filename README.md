@@ -138,6 +138,21 @@ $env:PHONOTE_PLATFORM = (Get-Location).Path
 powershell -NoProfile -ExecutionPolicy Bypass -File ..\PhoNote\scripts\build-backend.ps1
 ```
 
+### 在自己的客户端接入笔记助手
+
+启用 `pho_note` 和 `DRIVER_NOTES_UI=1` 后，可以通过 `/notes/api` 调用下列端点。在聊天和总结请求中显式传 `context`，模型只会收到本次指令、选中的文字和截图。只提问时传 `{"text":"","capture_ids":[]}`。已有客户端省略 `context` 时仍使用原来的笔记上下文。
+
+| POST 路径（相对 `/notes/api`） | 请求示例 | 用途 |
+| --- | --- | --- |
+| `/ai/test` | `{}` | 分别发送一条合成文本请求和一张测试色卡，返回 `text`、`vision` 两项的 `ok`、`detail`。使用已配置模型，会消耗其调用额度 |
+| `/notes/{id}/chat` | `{"message":"解释这个符号","context":{"text":"Δx","capture_ids":[]}}` | 在线提问。可从当前笔记的 `images` 中选择最多六个 `capture_id` |
+| `/notes/{id}/web-context` | `{"instruction":"解释这个符号","context":{"text":"Δx","capture_ids":[]}}` | 在任意 AI 模式下生成可复制的 `copy_text` 和需要手动附上的 `images` |
+| `/notes/{id}/replies/preview` | `{"reply":"Δx 表示自变量的增量。"}` | 预览普通 Markdown 或结构化回复，返回 `summary` 和 `edits` |
+| `/notes/{id}/messages` | `{"body":"Δx 表示自变量的增量。"}` | 用户选择保留后，将回答存入该篇笔记的讨论区 |
+| `/notes/{id}/apply` | `{"find":"","replace":"Δx 表示自变量的增量。","expected_body_md":""}` | 用户确认后追加或替换。把预览时的已保存正文放进 `expected_body_md`，正文已变会返回 409，客户端可刷新后再预览 |
+
+网页上下文和回复预览需要 `notes_read` 权限，在线聊天、模型测试和写入操作需要 `notes_write`。截图和文字在用户选定服务并发送后才需要交给服务商。
+
 ## 编写自己的插件
 
 **放在驱动库中运行**时，先定义工具的名称、输入与输出模型及 `async execute()`，再让插件的 `tools()` 返回这些工具。在本地插件目录的 `PLUGIN_FACTORIES` 中注册 ID 和工厂，随后即可用 `DRIVER_PLUGINS` 选择它。`setup()` 用于打开资源，`teardown()` 用于释放资源。插件实现版本与工具对外契约版本分别管理。可对照 [工具基类](src/driver_platform/tools/base.py)、[插件基类](src/driver_platform/plugins/base.py)、[SQLite 插件](src/driver_platform/plugins/sqlite.py) 和 [本地插件目录](src/driver_platform/plugins/catalog.py)。

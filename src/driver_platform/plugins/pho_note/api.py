@@ -24,7 +24,7 @@ from driver_platform.errors import (
     PermissionDeniedError,
     PluginNotFoundError,
 )
-from driver_platform.plugins.pho_note.ai import NoteAI
+from driver_platform.plugins.pho_note.ai import NoteAI, preview_reply
 from driver_platform.plugins.pho_note.mobile import ICON_SVG, MOBILE_HTML
 from driver_platform.plugins.pho_note.mobile import manifest as mobile_manifest_dict
 from driver_platform.plugins.pho_note.plugin import PhoNotePlugin
@@ -33,7 +33,13 @@ from driver_platform.plugins.pho_note.sync import SyncConfig
 from driver_platform.plugins.pho_note.sync import pull as sync_pull
 from driver_platform.plugins.pho_note.sync import push as sync_push
 from driver_platform.plugins.pho_note.sync import status as sync_status
-from driver_platform.plugins.pho_note.tools import run_chat, run_patch, run_summarize
+from driver_platform.plugins.pho_note.tools import (
+    ContextSelection,
+    run_chat,
+    run_patch,
+    run_summarize,
+    selected_note,
+)
 from driver_platform.security.http import PrincipalDep
 from driver_platform.security.keys import Principal
 
@@ -176,12 +182,30 @@ class SummarizeBody(BaseModel):
     model_config = {"extra": "forbid"}
 
     instruction: str = Field(default="", max_length=2000)
+    context: ContextSelection | None = None
 
 
 class ChatBody(BaseModel):
     model_config = {"extra": "forbid"}
 
     message: str = Field(min_length=1, max_length=4000)
+    context: ContextSelection | None = None
+
+
+class WebContextBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    instruction: str = Field(min_length=1, max_length=4000)
+    context: ContextSelection
+
+
+class PreviewReplyBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    reply: str = Field(min_length=1, max_length=100_000)
+
+
+class DiscussionReplyBody(BaseModel):
+    model_config = {"extra": "forbid"}
+    body: str = Field(min_length=1, max_length=100_000)
 
 
 class ApplyBody(BaseModel):
@@ -189,6 +213,7 @@ class ApplyBody(BaseModel):
 
     find: str = Field(default="")
     replace: str = Field(default="")
+    expected_body_md: str | None = None
 
 
 # --------------------------------------------------------------------- 路由
@@ -302,23 +327,46 @@ def build_router() -> APIRouter:
     ) -> list[dict[str, Any]]:
         return store.list_messages(note_id, limit=limit)
 
+    @router.post("/notes/{note_id}/messages", status_code=201, dependencies=[Write])
+    def save_reply(store: StoreDep, note_id: str, body: DiscussionReplyBody) -> dict[str, Any]:
+        store.get_note(note_id)
+        if not body.body.strip():
+            raise InvalidArgumentsError("讨论内容不能为空")
+        return store.add_message(note_id, role="assistant", body=body.body)
+
+    @router.post("/notes/{note_id}/replies/preview", dependencies=[Read])
+    def preview(store: StoreDep, note_id: str, body: PreviewReplyBody) -> dict[str, Any]:
+        store.get_note(note_id)
+        return preview_reply(body.reply)
+
+    @router.post("/notes/{note_id}/web-context", dependencies=[Read])
+    def web_context(
+        store: StoreDep, ai: AiDep, note_id: str, body: WebContextBody
+    ) -> dict[str, Any]:
+        note = selected_note(store, note_id, body.context)
+        return ai.manual_bundle(note=note, annotations=[], instruction=body.instruction)
+
+    @router.post("/ai/test", dependencies=[Write])
+    async def test_provider(ai: AiDep) -> dict[str, Any]:
+        return await ai.test_connection()
+
     @router.post("/notes/{note_id}/summarize", dependencies=[Write])
     async def summarize(
         store: StoreDep, ai: AiDep, note_id: str, body: Annotated[SummarizeBody, Body()]
     ) -> dict[str, Any]:
-        return await run_summarize(store, ai, note_id, body.instruction)
+        return await run_summarize(store, ai, note_id, body.instruction, body.context)
 
     @router.post("/notes/{note_id}/chat", dependencies=[Write])
     async def chat(
         store: StoreDep, ai: AiDep, note_id: str, body: Annotated[ChatBody, Body()]
     ) -> dict[str, Any]:
-        return await run_chat(store, ai, note_id, body.message)
+        return await run_chat(store, ai, note_id, body.message, body.context)
 
     @router.post("/notes/{note_id}/apply", dependencies=[Write])
     def apply_patch(
         store: StoreDep, note_id: str, body: Annotated[ApplyBody, Body()]
     ) -> dict[str, Any]:
-        return run_patch(store, note_id, body.find, body.replace)
+        return run_patch(store, note_id, body.find, body.replace, body.expected_body_md)
 
     @router.get("/captures", dependencies=[Read])
     def list_captures(

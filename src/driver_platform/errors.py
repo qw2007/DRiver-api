@@ -174,6 +174,11 @@ class NoteNotFoundError(PlatformError):
     status_code = 404
 
 
+class NoteChangedError(PlatformError):
+    code = "note_changed"
+    status_code = 409
+
+
 class NodeNameConflictError(PlatformError):
     """同层已经有同名节点。409 而不是 422：请求本身合法，只是和现有数据撞了，改个名字就能过。"""
 

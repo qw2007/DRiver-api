@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from typing import Any
@@ -493,3 +494,116 @@ def test_scope_guard_lets_full_power_through() -> None:
     _guard(Principal(fingerprint="all", scopes=None), "notes_write")
     with pytest.raises(PermissionDeniedError):
         _guard(Principal(fingerprint="ro", scopes=frozenset({"notes_read"})), "notes_write")
+
+
+def test_selected_context_filters_text_history_annotations_and_images(tmp_path: Path) -> None:
+    from driver_platform.plugins.pho_note.api import _ai
+
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return _model_reply()
+
+    with _client(tmp_path) as client:
+        client.app.dependency_overrides[_ai] = lambda: NoteAI(
+            AIConfig(mode="openai"), provider=_provider(handler)
+        )
+        api = "/notes/api"
+        note_id = _node(client, "private-title")
+        url = f"{api}/notes/{note_id}"
+        captures = []
+        for suffix in (b"unused", b"selected", b"unrelated"):
+            response = client.post(
+                f"{api}/captures",
+                json={
+                    "image_b64": base64.b64encode(PNG + suffix).decode(),
+                    "keep_original": True,
+                },
+            )
+            captures.append(response.json()["capture_id"])
+        client.put(f"{url}/images", json={"capture_ids": captures[:2]}).raise_for_status()
+        client.patch(url, json={"body_md": "private-body"}).raise_for_status()
+        client.post(f"{url}/annotations", json={"body_md": "private-annotation"}).raise_for_status()
+        client.post(f"{url}/messages", json={"body": "private-history"}).raise_for_status()
+        selection = {"text": "explicit-text", "capture_ids": [captures[1]]}
+
+        for operation, field in [("chat", "message"), ("summarize", "instruction")]:
+            response = client.post(f"{url}/{operation}", json={field: "task", "context": selection})
+            response.raise_for_status()
+            messages = seen[-1]["messages"]
+            assert len(messages) == 2
+            parts = messages[-1]["content"]
+            assert len(parts) == 2 and "explicit-text" in parts[0]["text"]
+            assert "private-" not in json.dumps(messages)
+            assert base64.b64decode(parts[1]["image_url"]["url"].split(",")[1]) == PNG + b"selected"
+
+        web = client.post(f"{url}/web-context", json={"instruction": "task", "context": selection})
+        web.raise_for_status()
+        assert "private-" not in web.json()["copy_text"]
+        assert "explicit-text" in web.json()["copy_text"]
+        assert [image["capture_id"] for image in web.json()["images"]] == [captures[1]]
+        client.post(
+            f"{url}/chat", json={"message": "task", "context": {"text": "", "capture_ids": []}}
+        ).raise_for_status()
+        assert isinstance(seen[-1]["messages"][-1]["content"], str)
+        assert "private-" not in json.dumps(seen[-1])
+        for ids in ([captures[2]], [captures[1], captures[1]]):
+            failed = client.post(
+                f"{url}/chat", json={"message": "task", "context": {"text": "", "capture_ids": ids}}
+            )
+            assert failed.status_code == 422
+        assert len(seen) == 3
+
+
+def test_import_requires_separate_confirmation_and_rejects_stale_preview(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        url = f"/notes/api/notes/{_node(client, '课堂')}"
+        original = "   an indented example"
+        client.patch(url, json={"body_md": original}).raise_for_status()
+        markdown = '\n附一个示例\n```json\n{"summary":"example","edits":[]}\n```\n'
+        patch = {"summary": "加一行", "edits": [{"find": "", "replace": "new"}]}
+        for reply, expected in (
+            (markdown, {"summary": markdown, "edits": []}),
+            (f"```json\n{json.dumps(patch)}\n```", patch),
+        ):
+            result = client.post(f"{url}/replies/preview", json={"reply": reply})
+            assert result.json() == expected
+        assert client.get(f"{url}/messages").json() == []
+        client.post(f"{url}/messages", json={"body": markdown}).raise_for_status()
+        assert client.get(f"{url}/messages").json()[0]["body"] == markdown
+        assert client.get(url).json()["body_md"] == original
+        request = {**patch["edits"][0], "expected_body_md": original}
+        result = client.post(f"{url}/apply", json=request)
+        assert result.json()["body_md"] == original + "\nnew"
+        retry = client.post(f"{url}/apply", json=request)
+        assert retry.status_code == 409 and retry.json()["error"]["code"] == "note_changed"
+        assert client.get(url).json()["body_md"] == original + "\nnew"
+
+
+@pytest.mark.parametrize("vision_answer,reads_image", [("red blue green", True), ("OK", False)])
+def test_capabilities_probe_uses_its_own_image_and_checks_the_answer(
+    tmp_path: Path, vision_answer: str, reads_image: bool
+) -> None:
+    from driver_platform.plugins.pho_note.api import _ai
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["response_format"] == {"type": "json_object"}
+        assert "private-content" not in json.dumps(payload)
+        parts = payload["messages"][-1]["content"]
+        if isinstance(parts, list):
+            assert parts[1]["image_url"]["url"].startswith("data:image/png;base64,")
+            return _model_reply(vision_answer)
+        return _model_reply("OK")
+
+    with _client(tmp_path, keys="r:notes_read,w:notes_write") as client:
+        _node(client, "private-content", key="w")
+        client.app.dependency_overrides[_ai] = lambda: NoteAI(
+            AIConfig(mode="openai"), provider=_provider(handler)
+        )
+        endpoint = "/notes/api/ai/test"
+        assert client.post(endpoint, headers={"X-API-Key": "r"}).status_code == 403
+        response = client.post(endpoint, json={}, headers={"X-API-Key": "w"})
+        assert response.json()["text"]["ok"]
+        assert response.json()["vision"]["ok"] is reads_image

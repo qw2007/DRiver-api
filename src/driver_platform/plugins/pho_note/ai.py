@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -20,6 +21,7 @@ from driver_platform.errors import (
     AiNotConfiguredError,
     AiReplyUnparsableError,
     AiUnavailableError,
+    InvalidArgumentsError,
 )
 from driver_platform.observability.context import outbound_trace_headers
 
@@ -160,7 +162,8 @@ class OpenAICompatProvider:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
-        body = _post(
+        body = await asyncio.to_thread(
+            _post,
             f"{self._base_url}/chat/completions",
             headers=headers,
             payload=payload,
@@ -237,7 +240,8 @@ class AnthropicProvider:
             "anthropic-version": ANTHROPIC_VERSION,
             "Content-Type": "application/json",
         }
-        body = _post(
+        body = await asyncio.to_thread(
+            _post,
             f"{self._base_url}/v1/messages",
             headers=headers,
             payload=payload,
@@ -310,7 +314,7 @@ def apply_edits(body: str, edits: Sequence[dict[str, str]]) -> tuple[str, list[i
         find = edit.get("find", "")
         replace = edit.get("replace", "")
         if find == "":
-            current = f"{current}\n{replace}".strip() if current else replace
+            current = f"{current}\n{replace}" if current else replace
             applied.append(index)
             continue
         if current.count(find) != 1:
@@ -319,6 +323,20 @@ def apply_edits(body: str, edits: Sequence[dict[str, str]]) -> tuple[str, list[i
         current = current.replace(find, replace, 1)
         applied.append(index)
     return current, applied, skipped
+
+
+def preview_reply(text: str) -> dict[str, Any]:
+    """Accept ordinary Markdown as well as a model's structured patch, without writing either."""
+    stripped = text.strip()
+    if not stripped:
+        raise InvalidArgumentsError("请先粘贴回复")
+    if not stripped.startswith("{") and _FENCE.fullmatch(stripped) is None:
+        return {"summary": text, "edits": []}
+    try:
+        parsed = parse_reply(text)
+    except AiReplyUnparsableError:
+        return {"summary": text, "edits": []}
+    return parsed if parsed["summary"] or parsed["edits"] else {"summary": text, "edits": []}
 
 
 # --------------------------------------------------------------------- 门面
@@ -358,6 +376,49 @@ class NoteAI:
         if images:
             lines.append(f"（随消息附上 {len(images)} 张截图）")
         return "\n".join(lines)
+
+    async def test_connection(self) -> dict[str, Any]:
+        """Exercise the same structured response format with fixed, non-user input."""
+        provider = self._require()
+        # A 360 × 120 palette PNG with three solid stripes (red, blue, green).
+        chart = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAWgAAAB4AgMAAACiKoBpAAAACVBMVEXmHiMUMuYYtC062mE3AAAA"
+            "SUlEQVR42u3MsQkAMAgAQXXH7L9KNrARweK+fbiMtje4FWuh0Wg0Go1Go9FoNBqNRqPRaDQajUaj"
+            "0Wg0Go1Go9FoNBqNRqOv0x9hPAGaoaROxAAAAABJRU5ErkJggg=="
+        )
+
+        async def check(
+            prompt: str, expected: str, images: Sequence[tuple[str, bytes]]
+        ) -> dict[str, Any]:
+            try:
+                reply = await provider.complete(
+                    [
+                        {
+                            "role": "system",
+                            "content": 'Return JSON: {"summary":"answer","edits":[]}',
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                    images=images,
+                    json_mode=True,
+                )
+                answer = parse_reply(reply)["summary"].lower()
+            except (AiUnavailableError, AiReplyUnparsableError) as exc:
+                return {"ok": False, "detail": str(exc)}
+            if re.findall(r"[a-z]+", answer) != expected.split():
+                return {"ok": False, "detail": "模型未正确回答测试问题"}
+            return {"ok": True, "detail": "测试通过"}
+
+        text, vision = await asyncio.gather(
+            check("Respond with the word OK in summary.", "ok", []),
+            check(
+                "Name the image's three colors from left to right. Use only three English "
+                "color words separated by spaces in summary.",
+                "red blue green",
+                [("image/png", chart)],
+            ),
+        )
+        return {"text": text, "vision": vision}
 
     async def run(
         self,

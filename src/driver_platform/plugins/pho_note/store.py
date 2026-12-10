@@ -31,6 +31,7 @@ from driver_platform.errors import (
     InvalidArgumentsError,
     NodeMoveInvalidError,
     NodeNameConflictError,
+    NoteChangedError,
     NoteNotFoundError,
 )
 
@@ -494,11 +495,14 @@ class Store:
         name: str | None = None,
         body_md: str | None = None,
         reason: str = "edit",
+        expected_body_md: str | None = None,
     ) -> dict[str, Any]:
         with self._lock, self._transaction(self._connection) as connection:
             row = self._node_row(connection, note_id)
             if row["kind"] != "note":
                 raise InvalidArgumentsError("这是目录，没有正文可改")
+            if expected_body_md is not None and row["body_md"] != expected_body_md:
+                raise NoteChangedError("正文已变更，请重新打开笔记再确认修改")
             new_name = row["name"] if name is None else _clean_name(name)
             new_body = row["body_md"] if body_md is None else body_md
             if body_md is not None and new_body != row["body_md"]:
