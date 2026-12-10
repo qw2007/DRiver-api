@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from ipaddress import IPv6Address, ip_address
 from typing import Any, Protocol
 
 import httpx
@@ -87,6 +88,19 @@ def _data_url(media_type: str, data: bytes) -> str:
     return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = httpx.URL(url).host.lower().removesuffix(".")
+    if host == "localhost":
+        return True
+    try:
+        address = ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
 def _post(
     url: str,
     *,
@@ -99,6 +113,10 @@ def _post(
     ``transport`` 只给测试注入（``httpx.MockTransport``），生产走默认传输。
     """
     try:
+        # 显式 transport 直连本机模型，仍使用 HTTPX 默认的 TLS 证书设置。
+        # 远端模型继续由 Client 按系统代理和 NO_PROXY 选择路由。
+        if transport is None and _is_loopback_url(url):
+            transport = httpx.HTTPTransport()
         with httpx.Client(transport=transport, timeout=DEFAULT_TIMEOUT) as client:
             # traceparent 一并发给模型服务：它若回显在响应头里，日志能把两边对上。
             response = client.post(

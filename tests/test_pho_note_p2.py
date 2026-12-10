@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Any
 
 import httpx
@@ -28,6 +30,7 @@ from driver_platform.plugins.pho_note.ai import (
     AIConfig,
     NoteAI,
     OpenAICompatProvider,
+    _is_loopback_url,
     apply_edits,
     build_provider,
     parse_reply,
@@ -175,6 +178,54 @@ def test_transport_failure_is_reported_as_unavailable() -> None:
         asyncio.run(ai.act(note=note, annotations=[], instruction="x"))
     assert getattr(caught.value, "code", "") == "ai_unavailable"
     assert "ConnectError" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "host,loopback",
+    [
+        ("LOCALHOST.", True),
+        ("127.0.1.22:4040", True),
+        ("[::1]:4040", True),
+        ("[::ffff:127.0.0.1]", True),
+        ("127.0.0.1.example.invalid", False),
+        ("localhost.example.invalid", False),
+        ("127.0.0.1@remote.invalid", False),
+        ("10.0.0.1", False),
+    ],
+)
+def test_model_proxy_bypass_is_limited_to_loopback(host: str, loopback: bool) -> None:
+    assert _is_loopback_url(f"http://{host}/v1/chat/completions") is loopback
+
+
+def test_local_model_bypasses_proxy_and_remote_model_uses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            paths.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices":[{"message":{"content":"ok"}}]}')
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        address = f"http://127.0.0.1:{server.server_port}"
+        for name in ("NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("HTTP_PROXY", "http_proxy"):
+            monkeypatch.setenv(name, address)
+        try:
+            for base in (address, "http://model.invalid"):
+                provider = OpenAICompatProvider(base_url=base, api_key="test", model="test")
+                assert asyncio.run(provider.complete([{"role": "user", "content": "test"}])) == "ok"
+        finally:
+            server.shutdown()
+            worker.join()
+    assert paths == ["/chat/completions", "http://model.invalid/chat/completions"]
 
 
 def test_missing_choices_becomes_unavailable() -> None:
