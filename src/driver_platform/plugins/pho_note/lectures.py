@@ -97,7 +97,10 @@ def _add_event(
     capture_id: str | None = None,
     annotation_id: str | None = None,
     message_id: str | None = None,
+    *,
+    offset_ms: int | None = None,
 ) -> dict[str, Any]:
+    # A question may refer to an earlier instant. Checkpoint the real clock, not that instant.
     _save_clock(db, lesson, now)
     event_id = "evt_" + uuid.uuid4().hex[:16]
     db.execute(
@@ -107,7 +110,7 @@ def _add_event(
         (
             event_id,
             lesson["id"],
-            lesson["elapsed_ms"],
+            lesson["elapsed_ms"] if offset_ms is None else offset_ms,
             kind,
             label,
             capture_id,
@@ -135,7 +138,7 @@ class LectureJournal:
             ).fetchone()
             return _sample(current, clock_ms()) if current else None
 
-    def recap(self) -> dict[str, Any] | None:
+    def recap(self, *, include_question: bool = False) -> dict[str, Any] | None:
         """Return a small home-screen summary even for a class with many slides."""
         with self.store._lock:
             db = self.store._connection
@@ -150,7 +153,16 @@ class LectureJournal:
                 " FROM lecture_events WHERE lecture_id=?",
                 (row["id"],),
             ).fetchone()
-            return {**_sample(row, clock_ms()), **dict(counts)}
+            result = {**_sample(row, clock_ms()), **dict(counts)}
+            if include_question:
+                question = db.execute(
+                    "SELECT id, offset_ms, label, capture_id FROM lecture_events"
+                    " WHERE lecture_id=? AND kind='question' AND resolved=0"
+                    " ORDER BY offset_ms, rowid LIMIT 1",
+                    (row["id"],),
+                ).fetchone()
+                result["question"] = dict(question) if question else None
+            return result
 
     def history(self, note_id: str) -> list[dict[str, Any]]:
         with self.store._lock:
@@ -224,7 +236,13 @@ class LectureJournal:
         return True
 
     def record(
-        self, lecture_id: str, *, kind: str, label: str = "", capture_id: str | None = None
+        self,
+        lecture_id: str,
+        *,
+        kind: str,
+        label: str = "",
+        capture_id: str | None = None,
+        anchor: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._write() as db:
             now = clock_ms()
@@ -232,6 +250,8 @@ class LectureJournal:
             if lesson["status"] != "running":
                 raise NoteChangedError("课堂未在进行，请先继续上课")
             label = label.strip()
+            if anchor is not None and kind != "question":
+                raise InvalidArgumentsError("只有疑问可以指定提问时的位置")
             if kind == "capture":
                 if not capture_id:
                     raise InvalidArgumentsError("缺少课堂截图")
@@ -242,6 +262,20 @@ class LectureJournal:
                 raise InvalidArgumentsError("请写下想回顾的内容")
             if capture_id is not None:
                 raise InvalidArgumentsError("课堂标记自动关联最近一次截图")
+            if anchor is not None:
+                offset = anchor["offset_ms"]
+                if not 0 <= offset <= lesson["elapsed_ms"]:
+                    raise InvalidArgumentsError("提问时间超出课堂范围")
+                if anchor["capture_event_id"] is not None:
+                    board = db.execute(
+                        "SELECT capture_id FROM lecture_events"
+                        " WHERE id=? AND lecture_id=? AND kind='capture' AND offset_ms<=?",
+                        (anchor["capture_event_id"], lecture_id, offset),
+                    ).fetchone()
+                    if not board or not board["capture_id"]:
+                        raise InvalidArgumentsError("请重新选择提问时已有的课堂板书")
+                    capture_id = board["capture_id"]
+                return _add_event(db, lesson, now, kind, label, capture_id, offset_ms=offset)
             latest = db.execute(
                 "SELECT capture_id FROM lecture_events WHERE lecture_id = ? AND kind='capture'"
                 " ORDER BY offset_ms DESC, rowid DESC LIMIT 1",

@@ -151,14 +151,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ..\PhoNote\scripts\build-bac
 
 ### 记录一节课的时间轴
 
-`pho_note` 0.5.0 把课堂时间轴、批注和配图放在同一个笔记库内。每个库同一时刻只能有一节进行中或暂停的课堂。所有操作使用原有的 `notes_read` 和 `notes_write` 权限。
+`pho_note` 0.5.1 把课堂时间轴、批注和配图放在同一个笔记库内。每个库同一时刻只能有一节进行中或暂停的课堂。所有操作使用原有的 `notes_read` 和 `notes_write` 权限。
 
 1. 对已有笔记执行 `POST /notes/{note_id}/lectures`，得到课堂 `id`。可通过 `GET /lectures/active` 找回尚未结束的课堂。
 2. 每 20 秒调用 `POST /lectures/{id}/checkpoint` 保存进度。间隔超过 90 秒或系统时间回拨时，进度停在上次保存的位置。把末尾的 `checkpoint` 换成 `pause`、`resume`、`end` 可以暂停、继续、下课。
 3. 对 `POST /lectures/{id}/events` 发送 `{"kind":"capture","capture_id":"cap_a"}` 关联已上传的截图，或发送 `{"kind":"question","label":"为什么 h 不能为 0？"}` 记录疑问。重点使用 `mark`。时间戳由服务端生成，单位是毫秒。图片超过笔记容量会返回 `attached: false`，仍能在时间轴查看。
 4. `GET /notes/{note_id}/lectures` 按时间倒序列出历次课堂。用 `GET /lectures/{id}` 读取一节课的所有事件，包含上课期间这篇笔记新增的批注和 AI 回复。标记和疑问可用 `PATCH /lectures/{id}/events/{event_id}` 改写 `label`，疑问还可提交 `{"resolved":true}`。同路径 `DELETE` 可移除标记或疑问。
 
-在首页用 `GET /lectures/recap` 获取最近已结束的课堂摘要，包含课名、时长、板书数 `capture_count` 和未解决的疑问数 `pending_questions`。该端点无需加载课堂内容，没有已结束的课堂时返回 `null`。
+**固定提问时的板书。** 当课堂详情返回 `can_anchor_questions: true` 时，在开始输入时记下课堂已过的毫秒数和所选板书事件的 `id`。保存时可向 `POST /lectures/{id}/events` 提交以下内容。
+
+```json
+{
+  "kind": "question",
+  "label": "为什么可以先约去 h？",
+  "anchor": { "offset_ms": 8000, "capture_event_id": "evt_abc" }
+}
+```
+
+即使输入期间又收到新图，这条问题仍记在第 8 秒。所选事件须是本节课在该时刻或之前的板书。只记时间时将 `capture_event_id` 设为 `null`。省略 `anchor` 则沿用提交时刻与最新板书。暂停期间不能新增事件，继续上课后可用原位置重试。
+
+在首页用 `GET /lectures/recap` 获取最近已结束的课堂摘要，包含课名、时长、板书数 `capture_count` 和未解决的疑问数 `pending_questions`。默认不返回事件正文。需要从首页直接复习时可加 `?include_question=true`，`question` 返回按时间排序的第一条待解疑问的 `id`、`offset_ms`、`label` 和 `capture_id`，没有待解疑问时为 `null`。没有已结束的课堂时整个响应为 `null`。
 
 ### 在自己的客户端接入笔记助手
 

@@ -209,12 +209,22 @@ class DiscussionReplyBody(BaseModel):
     body: str = Field(min_length=1, max_length=100_000)
 
 
+class QuestionAnchor(BaseModel):
+    """The slide belongs to this lecture. Null means there was no slide when typing began."""
+
+    model_config = {"extra": "forbid"}
+
+    offset_ms: int = Field(ge=0, strict=True)
+    capture_event_id: str | None = Field(min_length=1, max_length=80)
+
+
 class LectureEventBody(BaseModel):
     model_config = {"extra": "forbid"}
 
     kind: Literal["capture", "mark", "question"]
     capture_id: str | None = Field(default=None, max_length=80)
     label: str = Field(default="", max_length=500)
+    anchor: QuestionAnchor | None = None
 
 
 class LectureEditBody(BaseModel):
@@ -344,8 +354,8 @@ def build_router() -> APIRouter:
         return store.lectures.active()
 
     @router.get("/lectures/recap", dependencies=[Read])
-    def lecture_recap(store: StoreDep) -> dict[str, Any] | None:
-        return store.lectures.recap()
+    def lecture_recap(store: StoreDep, include_question: bool = False) -> dict[str, Any] | None:
+        return store.lectures.recap(include_question=include_question)
 
     @router.get("/notes/{note_id}/lectures", dependencies=[Read])
     def lecture_history(store: StoreDep, note_id: str) -> list[dict[str, Any]]:
@@ -357,7 +367,7 @@ def build_router() -> APIRouter:
 
     @router.get("/lectures/{lecture_id}", dependencies=[Read])
     def lecture_detail(store: StoreDep, lecture_id: str) -> dict[str, Any]:
-        return store.lectures.detail(lecture_id)
+        return {**store.lectures.detail(lecture_id), "can_anchor_questions": True}
 
     @router.post("/lectures/{lecture_id}/events", status_code=201, dependencies=[Write])
     def record_event(store: StoreDep, lecture_id: str, body: LectureEventBody) -> dict[str, Any]:

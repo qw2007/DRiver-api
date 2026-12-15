@@ -159,6 +159,80 @@ def test_timeline_preserves_capture_positions_and_links_only_its_own_annotations
     assert [e["kind"] for e in api.get(url).json()["events"]] == ["capture", "capture", "reply"]
 
 
+def test_question_keeps_the_start_of_typing_without_rewinding_the_clock(
+    api: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000_000
+    monkeypatch.setattr("driver_platform.plugins.pho_note.lectures.clock_ms", lambda: now)
+    url = start(api, note(api))
+    events = url + "/events"
+    first, second = upload(api, 1), upload(api, 2)
+    now += 3_000
+    board = api.post(events, json={"kind": "capture", "capture_id": first}).json()
+    anchor = {"offset_ms": 8_000, "capture_event_id": board["id"]}
+    now += 14_000
+    api.post(events, json={"kind": "capture", "capture_id": second})
+    ask = {"kind": "question", "label": "原来那一页", "anchor": anchor}
+    api.post(url + "/pause")
+    assert api.post(events, json=ask).status_code == 409
+    api.post(url + "/resume")
+    response = api.post(events, json=ask)
+    assert response.status_code == 201, response.text
+    assert response.json()["offset_ms"] == 8_000
+    assert response.json()["capture_id"] == first
+    now += 1_000
+    ordinary = api.post(events, json={"kind": "question", "label": "现在这一页"}).json()
+    assert ordinary["capture_id"] == second
+    assert ordinary["offset_ms"] == 18_000
+    before = {
+        "kind": "question",
+        "label": "尚未截图",
+        "anchor": {"offset_ms": 0, "capture_event_id": None},
+    }
+    assert api.post(events, json=before).json()["capture_id"] is None
+    detail = api.get(url).json()
+    assert detail["elapsed_ms"] == 18_000
+    assert [e["offset_ms"] for e in detail["events"]] == [0, 3000, 8000, 17000, 18000]
+
+
+def test_question_anchor_rejects_wrong_class_non_board_and_invalid_time(
+    api: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 1_800_000_000_000
+    monkeypatch.setattr("driver_platform.plugins.pho_note.lectures.clock_ms", lambda: now)
+    node = note(api)
+    old = start(api, node)
+    frame = {"kind": "capture", "capture_id": upload(api, 1)}
+    previous = api.post(old + "/events", json=frame).json()
+    api.post(old + "/end")
+    url = start(api, node)
+    events = url + "/events"
+    now += 400
+    board = api.post(events, json=frame).json()
+    mark = api.post(events, json={"kind": "mark"}).json()
+    for offset, event_id in [
+        (400, previous["id"]),
+        (400, mark["id"]),
+        (400, frame["capture_id"]),
+        (399, board["id"]),
+        (401, board["id"]),
+        (-1, None),
+        (True, None),
+    ]:
+        anchor = {"offset_ms": offset, "capture_event_id": event_id}
+        body = {"kind": "question", "label": "不应写入", "anchor": anchor}
+        assert api.post(events, json=body).status_code == 422
+    valid = {"offset_ms": 400, "capture_event_id": board["id"]}
+    for payload in [
+        frame,
+        {"kind": "mark"},
+        {"kind": "question", "label": "冲突", "capture_id": frame["capture_id"]},
+    ]:
+        assert api.post(events, json={**payload, "anchor": valid}).status_code == 422
+    assert len(api.get(url).json()["events"]) == 2
+    assert api.get(url).json()["can_anchor_questions"] is True
+
+
 def test_excess_slides_remain_in_staging_and_are_still_replayable(api: TestClient) -> None:
     captures = [upload(api, i) for i in range(51)]
     node = api.post(ROOT + "/notes", json={"title": "长课", "capture_ids": captures[:50]}).json()[
@@ -184,8 +258,13 @@ def test_recap_reports_last_finished_lesson_without_sending_event_bodies(api: Te
     ended = api.post(url + "/end").json()
     summary = api.get(recap, headers=reader).json()
     assert summary == {**ended, "capture_count": 1, "pending_questions": 1}
+    preview = api.get(recap + "?include_question=true", headers=reader).json()
+    assert preview["question"] == {
+        key: question.json()[key] for key in ("id", "offset_ms", "label", "capture_id")
+    }
     api.patch(url + "/events/" + question.json()["id"], json={"resolved": True})
     assert api.get(recap).json()["pending_questions"] == 0
+    assert api.get(recap + "?include_question=1").json()["question"] is None
     other = note(api, "另一门课")
     latest = start(api, other)
     assert api.get(recap).json()["note_id"] == node
