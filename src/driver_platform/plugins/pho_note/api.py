@@ -343,6 +343,10 @@ def build_router() -> APIRouter:
     def active_lecture(store: StoreDep) -> dict[str, Any] | None:
         return store.lectures.active()
 
+    @router.get("/lectures/recap", dependencies=[Read])
+    def lecture_recap(store: StoreDep) -> dict[str, Any] | None:
+        return store.lectures.recap()
+
     @router.get("/notes/{note_id}/lectures", dependencies=[Read])
     def lecture_history(store: StoreDep, note_id: str) -> list[dict[str, Any]]:
         return store.lectures.history(note_id)

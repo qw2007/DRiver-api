@@ -172,6 +172,29 @@ def test_excess_slides_remain_in_staging_and_are_still_replayable(api: TestClien
     assert [c["capture_id"] for c in api.get(ROOT + "/captures").json()] == [captures[50]]
 
 
+def test_recap_reports_last_finished_lesson_without_sending_event_bodies(api: TestClient) -> None:
+    recap = ROOT + "/lectures/recap"
+    reader = {"X-API-Key": "ro"}
+    assert api.get(recap, headers=reader).json() is None
+    node = note(api)
+    url = start(api, node)
+    api.post(url + "/events", json={"kind": "capture", "capture_id": upload(api, 7)})
+    question = api.post(url + "/events", json={"kind": "question", "label": "不应出现在摘要里"})
+    assert api.get(recap).json() is None
+    ended = api.post(url + "/end").json()
+    summary = api.get(recap, headers=reader).json()
+    assert summary == {**ended, "capture_count": 1, "pending_questions": 1}
+    api.patch(url + "/events/" + question.json()["id"], json={"resolved": True})
+    assert api.get(recap).json()["pending_questions"] == 0
+    other = note(api, "另一门课")
+    latest = start(api, other)
+    assert api.get(recap).json()["note_id"] == node
+    api.post(latest + "/end")
+    assert api.get(recap).json()["note_id"] == other
+    assert api.delete(ROOT + "/nodes/" + other).status_code == 200
+    assert api.get(recap).json()["id"] == ended["id"]
+
+
 def test_read_only_clients_can_review_but_cannot_record_or_modify_a_class(api: TestClient) -> None:
     node = note(api)
     reader = {"X-API-Key": "ro"}

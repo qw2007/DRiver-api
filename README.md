@@ -158,6 +158,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ..\PhoNote\scripts\build-bac
 3. 对 `POST /lectures/{id}/events` 发送 `{"kind":"capture","capture_id":"cap_a"}` 关联已上传的截图，或发送 `{"kind":"question","label":"为什么 h 不能为 0？"}` 记录疑问。重点使用 `mark`。时间戳由服务端生成，单位是毫秒。图片超过笔记容量会返回 `attached: false`，仍能在时间轴查看。
 4. `GET /notes/{note_id}/lectures` 按时间倒序列出历次课堂。用 `GET /lectures/{id}` 读取一节课的所有事件，包含上课期间这篇笔记新增的批注和 AI 回复。标记和疑问可用 `PATCH /lectures/{id}/events/{event_id}` 改写 `label`，疑问还可提交 `{"resolved":true}`。同路径 `DELETE` 可移除标记或疑问。
 
+在首页用 `GET /lectures/recap` 获取最近已结束的课堂摘要，包含课名、时长、板书数 `capture_count` 和未解决的疑问数 `pending_questions`。该端点无需加载课堂内容，没有已结束的课堂时返回 `null`。
+
 ### 在自己的客户端接入笔记助手
 
 启用 `pho_note` 和 `DRIVER_NOTES_UI=1` 后，可以通过 `/notes/api` 调用下列端点。在聊天和总结请求中显式传 `context`，模型只会收到本次指令、选中的文字和截图。只提问时传 `{"text":"","capture_ids":[]}`。已有客户端省略 `context` 时仍使用原来的笔记上下文。

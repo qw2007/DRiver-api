@@ -135,6 +135,23 @@ class LectureJournal:
             ).fetchone()
             return _sample(current, clock_ms()) if current else None
 
+    def recap(self) -> dict[str, Any] | None:
+        """Return a small home-screen summary even for a class with many slides."""
+        with self.store._lock:
+            db = self.store._connection
+            row = db.execute(
+                _SUMMARY + " WHERE l.status = 'ended' ORDER BY l.rowid DESC LIMIT 1"
+            ).fetchone()
+            if not row:
+                return None
+            counts = db.execute(
+                "SELECT count(*) FILTER (WHERE kind='capture') AS capture_count,"
+                " count(*) FILTER (WHERE kind='question' AND resolved=0) AS pending_questions"
+                " FROM lecture_events WHERE lecture_id=?",
+                (row["id"],),
+            ).fetchone()
+            return {**_sample(row, clock_ms()), **dict(counts)}
+
     def history(self, note_id: str) -> list[dict[str, Any]]:
         with self.store._lock:
             db = self.store._connection
