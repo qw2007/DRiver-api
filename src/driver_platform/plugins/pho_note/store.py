@@ -34,8 +34,9 @@ from driver_platform.errors import (
     NoteChangedError,
     NoteNotFoundError,
 )
+from driver_platform.plugins.pho_note.lectures import LECTURE_SCHEMA, LectureJournal
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: 建库脚本。``user_version`` 是迁移版本号，P1 起每加一版就在这里追加一段。
 _SCHEMA = """
@@ -197,6 +198,7 @@ class Store:
         # 同一连接上，写入后的读取与本次写入共享锁。
         self._lock = threading.RLock()
         self._connection = self._open()
+        self.lectures = LectureJournal(self, IMAGE_LIMIT)
 
     # ---------------------------------------------------------------- 生命周期
 
@@ -210,7 +212,7 @@ class Store:
         connection.execute("PRAGMA busy_timeout = 5000")
         # executescript 会先隐式 COMMIT，所以不能套在我们自己的事务里（会报
         # "cannot commit - no transaction is active"）；建表本身是幂等的。
-        connection.executescript(_SCHEMA)
+        connection.executescript(_SCHEMA + LECTURE_SCHEMA)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.commit()
         return connection
@@ -482,6 +484,12 @@ class Store:
         with self._lock, self._transaction(self._connection) as connection:
             self._node_row(connection, node_id)
             size = self._subtree_size(connection, node_id)
+            current = self.lectures.active()
+            if current and (
+                current["note_id"] == node_id
+                or self._is_descendant(connection, node_id, current["note_id"])
+            ):
+                raise NoteChangedError("请先结束课堂再删除这篇笔记")
             if size > 1 and not recursive:
                 raise InvalidArgumentsError(
                     f"节点下还有 {size - 1} 个子孙；确认要一起删就传 recursive=true"
@@ -613,6 +621,13 @@ class Store:
                     _now(),
                 ),
             )
+            image_id = anchor.get("capture_id")
+            self.lectures.link(
+                connection,
+                note_id,
+                annotation_id=annotation_id,
+                capture_id=image_id if kind == "image" and isinstance(image_id, str) else None,
+            )
             return self._annotation_dict(
                 connection.execute(
                     "SELECT * FROM annotations WHERE id = ?", (annotation_id,)
@@ -679,6 +694,8 @@ class Store:
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (message_id, note_id, role, body, revision_id, _now()),
             )
+            if role == "assistant":
+                self.lectures.link(connection, note_id, message_id=message_id)
         return {
             "message_id": message_id,
             "note_id": note_id,

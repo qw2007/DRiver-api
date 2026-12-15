@@ -209,6 +209,21 @@ class DiscussionReplyBody(BaseModel):
     body: str = Field(min_length=1, max_length=100_000)
 
 
+class LectureEventBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    kind: Literal["capture", "mark", "question"]
+    capture_id: str | None = Field(default=None, max_length=80)
+    label: str = Field(default="", max_length=500)
+
+
+class LectureEditBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    label: str | None = Field(default=None, max_length=500)
+    resolved: bool | None = None
+
+
 class ApplyBody(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -323,6 +338,42 @@ def build_router() -> APIRouter:
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
         )
+
+    @router.get("/lectures/active", dependencies=[Read])
+    def active_lecture(store: StoreDep) -> dict[str, Any] | None:
+        return store.lectures.active()
+
+    @router.get("/notes/{note_id}/lectures", dependencies=[Read])
+    def lecture_history(store: StoreDep, note_id: str) -> list[dict[str, Any]]:
+        return store.lectures.history(note_id)
+
+    @router.post("/notes/{note_id}/lectures", status_code=201, dependencies=[Write])
+    def begin_lecture(store: StoreDep, note_id: str) -> dict[str, Any]:
+        return store.lectures.start(note_id)
+
+    @router.get("/lectures/{lecture_id}", dependencies=[Read])
+    def lecture_detail(store: StoreDep, lecture_id: str) -> dict[str, Any]:
+        return store.lectures.detail(lecture_id)
+
+    @router.post("/lectures/{lecture_id}/events", status_code=201, dependencies=[Write])
+    def record_event(store: StoreDep, lecture_id: str, body: LectureEventBody) -> dict[str, Any]:
+        return store.lectures.record(lecture_id, **body.model_dump())
+
+    @router.patch("/lectures/{lecture_id}/events/{event_id}", dependencies=[Write])
+    def edit_event(
+        store: StoreDep, lecture_id: str, event_id: str, body: LectureEditBody
+    ) -> dict[str, Any]:
+        return store.lectures.edit(lecture_id, event_id, **body.model_dump())
+
+    @router.delete("/lectures/{lecture_id}/events/{event_id}", dependencies=[Write])
+    def delete_event(store: StoreDep, lecture_id: str, event_id: str) -> dict[str, Any]:
+        return store.lectures.edit(lecture_id, event_id, delete=True)
+
+    @router.post("/lectures/{lecture_id}/{action}", dependencies=[Write])
+    def lecture_control(
+        store: StoreDep, lecture_id: str, action: Literal["pause", "resume", "end", "checkpoint"]
+    ) -> dict[str, Any]:
+        return store.lectures.control(lecture_id, action)
 
     @router.get("/notes/{note_id}/messages", dependencies=[Read])
     def messages(
