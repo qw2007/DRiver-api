@@ -28,7 +28,7 @@ from driver_platform.plugins.pho_note.ai import NoteAI, preview_reply
 from driver_platform.plugins.pho_note.mobile import ICON_SVG, MOBILE_HTML
 from driver_platform.plugins.pho_note.mobile import manifest as mobile_manifest_dict
 from driver_platform.plugins.pho_note.plugin import PhoNotePlugin
-from driver_platform.plugins.pho_note.store import Store
+from driver_platform.plugins.pho_note.store import IMAGE_LIMIT, Store
 from driver_platform.plugins.pho_note.sync import SyncConfig
 from driver_platform.plugins.pho_note.sync import pull as sync_pull
 from driver_platform.plugins.pho_note.sync import push as sync_push
@@ -141,7 +141,7 @@ class ComposeBody(BaseModel):
     model_config = {"extra": "forbid"}
 
     parent_id: str | None = None
-    capture_ids: list[str] = Field(min_length=1, max_length=50)
+    capture_ids: list[str] = Field(min_length=1, max_length=IMAGE_LIMIT)
     title: str = Field(min_length=1, max_length=200)
     body_md: str = ""
 
@@ -160,7 +160,8 @@ class UploadCaptureBody(BaseModel):
 class SetImagesBody(BaseModel):
     model_config = {"extra": "forbid"}
 
-    capture_ids: list[str] = Field(max_length=50)
+    capture_ids: list[str] = Field(max_length=IMAGE_LIMIT)
+    expected_capture_ids: list[str] | None = Field(default=None, max_length=IMAGE_LIMIT)
 
 
 class AnnotateBody(BaseModel):
@@ -286,7 +287,9 @@ def build_router() -> APIRouter:
     def set_images(
         store: StoreDep, note_id: str, body: Annotated[SetImagesBody, Body()]
     ) -> dict[str, Any]:
-        return store.set_images(note_id, body.capture_ids)
+        return store.set_images(
+            note_id, body.capture_ids, expected_capture_ids=body.expected_capture_ids
+        )
 
     @router.post("/notes/{note_id}/annotations", status_code=201, dependencies=[Write])
     def annotate(
@@ -373,8 +376,9 @@ def build_router() -> APIRouter:
         store: StoreDep,
         limit: Annotated[int, Query(ge=1, le=200)] = 60,
         unused_only: bool = True,
+        before: Annotated[str | None, Query(max_length=80)] = None,
     ) -> list[dict[str, Any]]:
-        return store.list_captures(limit=limit, unused_only=unused_only)
+        return store.list_captures(limit=limit, unused_only=unused_only, before=before)
 
     @router.post("/captures", status_code=201, dependencies=[Write])
     def upload_capture(

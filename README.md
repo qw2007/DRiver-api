@@ -138,6 +138,17 @@ $env:PHONOTE_PLATFORM = (Get-Location).Path
 powershell -NoProfile -ExecutionPolicy Bypass -File ..\PhoNote\scripts\build-backend.ps1
 ```
 
+### 管理课堂截图和搜索笔记
+
+启用 `pho_note` 和 `DRIVER_NOTES_UI=1` 后，下面的路径都相对 `/notes/api`。读取需要 `notes_read`，写入需要 `notes_write`。
+
+| 请求 | 客户端用法 |
+| --- | --- |
+| `GET /captures?unused_only=true&limit=60` | 最新截图在前，同一秒内按入库顺序倒排。继续读取时传 `before=上一页最后的capture_id`，新截图不会挤掉旧页。每页最多 200 张 |
+| `POST /notes` | 提交 `{"title":"导数","capture_ids":["cap_a","cap_b"]}`。按传入顺序挂图，每篇最多 50 张，图片无效时取消整次创建 |
+| `PUT /notes/{id}/images` | 先读笔记，再提交 `{"expected_capture_ids":["cap_a"],"capture_ids":["cap_a","cap_b"]}` 追加图片。原列表已变时返回 409。省略校验字段会整体替换配图 |
+| `GET /notes?query=差商` | 匹配标题或正文，返回带上下文的 `snippet`。百分号和下划线按字面量匹配 |
+
 ### 在自己的客户端接入笔记助手
 
 启用 `pho_note` 和 `DRIVER_NOTES_UI=1` 后，可以通过 `/notes/api` 调用下列端点。在聊天和总结请求中显式传 `context`，模型只会收到本次指令、选中的文字和截图。只提问时传 `{"text":"","capture_ids":[]}`。已有客户端省略 `context` 时仍使用原来的笔记上下文。

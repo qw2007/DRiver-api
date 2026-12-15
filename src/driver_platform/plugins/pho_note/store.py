@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS note_images (
     PRIMARY KEY (note_id, capture_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_capture_time ON captures (created_at);
+CREATE INDEX IF NOT EXISTS idx_note_images_capture ON note_images (capture_id);
+
 CREATE TABLE IF NOT EXISTS annotations (
     id TEXT PRIMARY KEY,
     note_id TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
@@ -123,6 +126,7 @@ _SUFFIXES["image/webp"] = ".webp"
 _MAX_NAME_ATTEMPTS = 100
 
 NAME_LIMIT = 200
+IMAGE_LIMIT = 50
 
 #: 入库图片的长边上限（像素）。截图存原尺寸会把一个学期的课变成几百 MB；
 #: 1600 对「看代码/看公式」已经够清楚，再大只是浪费磁盘与模型 token。
@@ -190,7 +194,7 @@ class Store:
         self.root = Path(root)
         self.db_path = self.root / "phonote.db"
         self.media_root = self.root / "media"
-        # RLock：compose() 会先建节点再挂图，两层都要拿锁（普通 Lock 会自己锁死自己）。
+        # 同一连接上，写入后的读取与本次写入共享锁。
         self._lock = threading.RLock()
         self._connection = self._open()
 
@@ -249,14 +253,19 @@ class Store:
             if not body_md.strip():
                 body_md = TEMPLATES[template]
         with self._lock, self._transaction(self._connection) as connection:
-            if parent_id is not None and self._folder_is_missing(connection, parent_id):
-                raise InvalidArgumentsError(
-                    f"父节点不存在或不是目录：{parent_id}",
-                    details=[{"type": "unknown_parent", "loc": ["parent_id"], "msg": parent_id}],
-                )
-            position = self._next_position(connection, parent_id)
-            node_id = self._insert_unique(connection, parent_id, kind, clean, position, body_md)
+            node_id = self._create_node(connection, parent_id, kind, clean, body_md)
             return self._node_dict(connection, node_id)
+
+    def _create_node(
+        self, connection: sqlite3.Connection, parent_id: str | None, kind: str, name: str, body: str
+    ) -> str:
+        if parent_id is not None and self._folder_is_missing(connection, parent_id):
+            raise InvalidArgumentsError(
+                f"父节点不存在或不是目录：{parent_id}",
+                details=[{"type": "unknown_parent", "loc": ["parent_id"], "msg": parent_id}],
+            )
+        position = self._next_position(connection, parent_id)
+        return self._insert_unique(connection, parent_id, kind, name, position, body)
 
     def tree(self, *, include_body: bool = False) -> list[dict[str, Any]]:
         with self._lock:
@@ -350,13 +359,23 @@ class Store:
             )
         return _capture_dict(row)
 
-    def list_captures(self, *, limit: int, unused_only: bool) -> list[dict[str, Any]]:
-        query = "SELECT * FROM captures"
+    def list_captures(
+        self, *, limit: int, unused_only: bool, before: str | None = None
+    ) -> list[dict[str, Any]]:
+        # rowid breaks ties for bursts within the same second. Anchor pages on
+        # a capture ID so an upload between requests cannot shift older pages.
+        query = "SELECT * FROM captures WHERE 1"
+        args: list[Any] = []
         if unused_only:
-            query += " WHERE id NOT IN (SELECT capture_id FROM note_images)"
-        query += " ORDER BY created_at DESC LIMIT ?"
+            query += " AND id NOT IN (SELECT capture_id FROM note_images)"
+        if before is not None:
+            query += (
+                " AND (created_at, rowid) < (SELECT created_at, rowid FROM captures WHERE id = ?)"
+            )
+            args.append(before)
+        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
         with self._lock:
-            rows = self._connection.execute(query, (limit,)).fetchall()
+            rows = self._connection.execute(query, (*args, limit)).fetchall()
         return [_capture_dict(row) for row in rows]
 
     # ------------------------------------------------------------------ 笔记
@@ -372,25 +391,10 @@ class Store:
         """把缓冲区里的一批图组成为一篇笔记：建节点 + 按顺序挂图，一次事务。"""
         if not capture_ids:
             raise InvalidArgumentsError("至少选一张图片")
-        node = self.create_node(parent_id=parent_id, kind="note", name=title, body_md=body_md)
         with self._lock, self._transaction(self._connection) as connection:
-            for position, capture_id in enumerate(capture_ids):
-                exists = connection.execute(
-                    "SELECT 1 FROM captures WHERE id = ?", (capture_id,)
-                ).fetchone()
-                if exists is None:
-                    raise InvalidArgumentsError(
-                        f"图片不存在：{capture_id}",
-                        details=[
-                            {"type": "unknown_capture", "loc": ["capture_ids"], "msg": capture_id}
-                        ],
-                    )
-                connection.execute(
-                    "INSERT OR IGNORE INTO note_images (note_id, capture_id, position)"
-                    " VALUES (?, ?, ?)",
-                    (node["id"], capture_id, position),
-                )
-        return self.get_note(node["id"])
+            node_id = self._create_node(connection, parent_id, "note", _clean_name(title), body_md)
+            self._link_images(connection, node_id, list(dict.fromkeys(capture_ids)))
+            return self.get_note(node_id)
 
     def get_note(self, note_id: str) -> dict[str, Any]:
         with self._lock:
@@ -526,40 +530,54 @@ class Store:
         pattern = f"%{escaped}%"
         with self._lock:
             rows = self._connection.execute(
-                "SELECT id, parent_id, name, updated_at, substr(body_md, 1, 200) AS snippet"
+                "SELECT id, parent_id, name, updated_at,"
+                " substr(body_md, max(1, instr(lower(body_md), lower(?)) - 54),"
+                " max(200, length(?) + 54)) AS snippet"
                 " FROM nodes WHERE kind = 'note'"
                 " AND (name LIKE ? ESCAPE '\\' OR body_md LIKE ? ESCAPE '\\')"
                 " ORDER BY updated_at DESC LIMIT ?",
-                (pattern, pattern, limit),
+                (query, query, pattern, pattern, limit),
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def set_images(self, note_id: str, capture_ids: list[str]) -> dict[str, Any]:
+    def set_images(
+        self, note_id: str, capture_ids: list[str], *, expected_capture_ids: list[str] | None = None
+    ) -> dict[str, Any]:
         """用给定顺序整体重写一篇笔记的图片列表（增、删、重排都走这一条路径）。"""
         with self._lock, self._transaction(self._connection) as connection:
             row = self._node_row(connection, note_id)
             if row["kind"] != "note":
                 raise InvalidArgumentsError("目录不能挂图片")
-            for capture_id in capture_ids:
-                if (
-                    connection.execute(
-                        "SELECT 1 FROM captures WHERE id = ?", (capture_id,)
-                    ).fetchone()
-                    is None
-                ):
-                    raise InvalidArgumentsError(
-                        f"图片不存在：{capture_id}",
-                        details=[
-                            {"type": "unknown_capture", "loc": ["capture_ids"], "msg": capture_id}
-                        ],
-                    )
-            connection.execute("DELETE FROM note_images WHERE note_id = ?", (note_id,))
-            for position, capture_id in enumerate(capture_ids):
-                connection.execute(
-                    "INSERT INTO note_images (note_id, capture_id, position) VALUES (?, ?, ?)",
-                    (note_id, capture_id, position),
+            if expected_capture_ids is not None:
+                current = connection.execute(
+                    "SELECT capture_id FROM note_images WHERE note_id = ? ORDER BY position",
+                    (note_id,),
                 )
-        return self.get_note(note_id)
+                if [item[0] for item in current] != expected_capture_ids:
+                    raise NoteChangedError("配图已变更，请重新打开笔记后再试")
+            connection.execute("DELETE FROM note_images WHERE note_id = ?", (note_id,))
+            self._link_images(connection, note_id, capture_ids)
+            connection.execute("UPDATE nodes SET updated_at = ? WHERE id = ?", (_now(), note_id))
+            return self.get_note(note_id)
+
+    @staticmethod
+    def _link_images(connection: sqlite3.Connection, note_id: str, capture_ids: list[str]) -> None:
+        if len(capture_ids) > IMAGE_LIMIT or len(capture_ids) != len(set(capture_ids)):
+            raise InvalidArgumentsError(f"每篇最多 {IMAGE_LIMIT} 张图片，且不能重复")
+        for position, capture_id in enumerate(capture_ids):
+            if not connection.execute(
+                "SELECT 1 FROM captures WHERE id = ?", (capture_id,)
+            ).fetchone():
+                raise InvalidArgumentsError(
+                    f"图片不存在：{capture_id}",
+                    details=[
+                        {"type": "unknown_capture", "loc": ["capture_ids"], "msg": capture_id}
+                    ],
+                )
+            connection.execute(
+                "INSERT INTO note_images (note_id, capture_id, position) VALUES (?, ?, ?)",
+                (note_id, capture_id, position),
+            )
 
     # ------------------------------------------------------------- 批注
 

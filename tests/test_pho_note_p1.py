@@ -191,6 +191,77 @@ def _upload(client: TestClient, headers: dict[str, str] | None = None) -> dict[s
     return response.json()
 
 
+def test_buffer_pages_do_not_skip_same_second_or_new_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "driver_platform.plugins.pho_note.store._now", lambda: "2026-12-15T01:00:00Z"
+    )
+    with _client(tmp_path) as client:
+        url = "/notes/api/captures"
+
+        def add(page: int) -> str:
+            data = base64.b64encode(PNG + bytes([page])).decode()
+            return str(client.post(url, json={"image_b64": data}).json()["capture_id"])
+
+        ids = [add(n) for n in range(5)]
+        newest = client.get(url, params={"limit": 2}).json()
+        assert [i["capture_id"] for i in newest] == [ids[4], ids[3]]
+        add(5)
+        older = client.get(url, params={"before": ids[3], "limit": 2}).json()
+        assert [i["capture_id"] for i in older] == [ids[2], ids[1]]
+        assert client.get(url, params={"before": ids[0]}).json() == []
+
+
+def test_failed_compose_leaves_no_empty_note_or_partial_links(store: Store) -> None:
+    from driver_platform.errors import InvalidArgumentsError
+
+    capture = _capture(store)
+    with pytest.raises(InvalidArgumentsError):
+        store.compose(
+            parent_id=None, title="高数", capture_ids=[capture["capture_id"], "gone"], body_md=""
+        )
+    assert store.tree() == []
+    assert store.list_captures(limit=1, unused_only=True) == [capture]
+
+
+def test_image_updates_reject_stale_append_and_undo_without_overwriting(tmp_path: Path) -> None:
+    with _client(tmp_path) as client:
+        first = _upload(client)["capture_id"]
+        second = client.post(
+            "/notes/api/captures", json={"image_b64": base64.b64encode(PNG + b"2").decode()}
+        ).json()["capture_id"]
+        note = client.post(
+            "/notes/api/notes", json={"title": "导数", "capture_ids": [first], "body_md": "差商"}
+        ).json()
+        url = "/notes/api/notes/" + note["id"]
+        client.post(url + "/annotations", json={"body_md": "h 不能等于 0"})
+        before = client.get(url).json()
+        change = {"capture_ids": [first, second], "expected_capture_ids": [first]}
+        updated = client.put(url + "/images", json=change)
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["annotations"] == before["annotations"]
+        assert updated.json()["body_md"] == "差商"
+        assert client.put(url + "/images", json=change).status_code == 409
+        undo = {"capture_ids": [first], "expected_capture_ids": [first, second]}
+        client.put(url + "/images", json={"capture_ids": [second, first]})
+        assert client.put(url + "/images", json=undo).status_code == 409
+        assert [i["capture_id"] for i in client.get(url).json()["images"]] == [second, first]
+        duplicate = client.put(url + "/images", json={"capture_ids": [second, second]})
+        assert 400 <= duplicate.status_code < 500
+
+
+def test_search_snippet_includes_late_literal_hit_without_shipping_the_document(
+    store: Store,
+) -> None:
+    body = "讲义" * 300 + "求差商 H_5% 的极限" + "补充" * 300
+    store.create_node(parent_id=None, kind="note", name="导数", body_md=body)
+    [result] = store.list_notes(query="h_5%")
+    assert "求差商 H_5% 的极限" in result["snippet"]
+    assert len(result["snippet"]) <= 200
+    assert "body_md" not in result
+
+
 def test_rest_tree_compose_and_read_back(tmp_path: Path) -> None:
     with _client(tmp_path) as client:
         folder = client.post("/notes/api/nodes", json={"kind": "folder", "name": "课程"}).json()
