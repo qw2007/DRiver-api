@@ -218,6 +218,25 @@ class QuestionAnchor(BaseModel):
     capture_event_id: str | None = Field(min_length=1, max_length=80)
 
 
+class Passage(BaseModel):
+    """A small Markdown excerpt with a UTF-16 offset and optional disambiguation."""
+
+    model_config = {"extra": "forbid"}
+
+    offset: int = Field(ge=0, le=2**31 - 1, strict=True)
+    quote: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    prefix: str = Field(default="", max_length=64)
+    suffix: str = Field(default="", max_length=64)
+
+
+class LectureReviewBody(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    expected_revision: int = Field(ge=0, le=2**31 - 1, strict=True)
+    passage: Passage | None
+    thought: str = Field(max_length=20_000)
+
+
 class LectureEventBody(BaseModel):
     model_config = {"extra": "forbid"}
 
@@ -225,6 +244,7 @@ class LectureEventBody(BaseModel):
     capture_id: str | None = Field(default=None, max_length=80)
     label: str = Field(default="", max_length=500)
     anchor: QuestionAnchor | None = None
+    passage: Passage | None = None
 
 
 class LectureEditBody(BaseModel):
@@ -367,11 +387,21 @@ def build_router() -> APIRouter:
 
     @router.get("/lectures/{lecture_id}", dependencies=[Read])
     def lecture_detail(store: StoreDep, lecture_id: str) -> dict[str, Any]:
-        return {**store.lectures.detail(lecture_id), "can_anchor_questions": True}
+        return {
+            **store.lectures.detail(lecture_id),
+            "can_anchor_questions": True,
+            "can_review_passages": True,
+        }
 
     @router.post("/lectures/{lecture_id}/events", status_code=201, dependencies=[Write])
     def record_event(store: StoreDep, lecture_id: str, body: LectureEventBody) -> dict[str, Any]:
         return store.lectures.record(lecture_id, **body.model_dump())
+
+    @router.put("/lectures/{lecture_id}/events/{event_id}/review", dependencies=[Write])
+    def save_review(
+        store: StoreDep, lecture_id: str, event_id: str, body: LectureReviewBody
+    ) -> dict[str, Any]:
+        return store.lectures.review(lecture_id, event_id, **body.model_dump())
 
     @router.patch("/lectures/{lecture_id}/events/{event_id}", dependencies=[Write])
     def edit_event(

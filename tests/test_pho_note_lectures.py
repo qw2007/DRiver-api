@@ -314,3 +314,82 @@ def test_old_db_gains_timeline_and_backup_includes_events_without_rewriting_note
         snapshot.close()
     finally:
         store.close()
+
+
+def test_event_review_is_owned_by_the_lecture_and_does_not_change_source(api: TestClient) -> None:
+    node = note(api)
+    first = start(api, node)
+    passage = {"offset": 0, "quote": "推导", "prefix": "", "suffix": ""}
+    created = api.post(first + "/events", json={"kind": "mark", "passage": passage})
+    assert created.status_code == 201
+    event = created.json()
+    assert event["review"] == {"revision": 1, "passage": passage, "thought": ""}
+    api.post(first + "/end")
+    second = start(api, node)
+    api.post(second + "/events", json={"kind": "mark"})
+    api.post(second + "/end")
+    suffix = f"/events/{event['id']}/review"
+    change = {"expected_revision": 1, "passage": passage, "thought": "先判断 $h$ 是否为零。"}
+    assert api.put(second + suffix, json=change).status_code == 404
+    readonly = {"X-API-Key": "ro"}
+    assert api.put(first + suffix, json=change, headers=readonly).status_code == 403
+    updated = api.put(first + suffix, json=change)
+    assert updated.status_code == 200
+    assert updated.json()["revision"] == 2
+    assert api.put(first + suffix, json=change).status_code == 409
+    details = api.get(first, headers=readonly).json()
+    assert details["can_review_passages"] is True
+    assert details["events"][0]["review"] == updated.json()
+    assert api.get(second).json()["events"][0]["review"] is None
+    assert api.get(f"{ROOT}/notes/{node}").json()["body_md"] == "推导"
+    assert api.get(f"{ROOT}/notes/{node}/revisions").json() == []
+    assert "thought" not in api.get(ROOT + "/lectures/recap?include_question=true").text
+    unlink = {**change, "expected_revision": 2, "passage": None}
+    assert api.put(first + suffix, json=unlink).json()["thought"] == change["thought"]
+    assert api.delete(first + "/events/" + event["id"]).status_code == 200
+    assert api.put(first + suffix, json=unlink).status_code == 404
+
+
+def test_review_on_a_legacy_event_rejects_bad_fields(api: TestClient) -> None:
+    url = start(api, note(api))
+    request = {"kind": "question", "label": "哪一步？"}
+    event = api.post(url + "/events", json=request).json()
+    review = url + f"/events/{event['id']}/review"
+    for passage in [
+        {"offset": -1, "quote": "无效"},
+        {"offset": False, "quote": "无效"},
+        {"offset": 0, "quote": ""},
+        {"offset": 0, "quote": "超" * 257},
+        {"offset": 0, "quote": "推导", "lecture_id": "伪造"},
+    ]:
+        assert api.post(url + "/events", json={**request, "passage": passage}).status_code == 422
+    payload = {"expected_revision": 0, "passage": None, "thought": "只有思路"}
+    assert api.put(review, json={**payload, "thought": "超" * 20001}).status_code == 422
+    assert api.put(review, json=payload).json()["revision"] == 1
+    updated = api.patch(url + "/events/" + event["id"], json={"resolved": True})
+    assert updated.json()["review"]["thought"] == "只有思路"
+    assert len(api.get(url).json()["events"]) == 1
+
+
+def test_review_migration_and_backup_preserve_old_and_new_data(tmp_path: Path) -> None:
+    root = tmp_path / "old"
+    old = Store(root)
+    node = old.create_node(parent_id=None, kind="note", name="旧课", body_md="原文")["id"]
+    lecture = old.lectures.start(node)["id"]
+    event = old.lectures.record(lecture, kind="mark")["id"]
+    old.close()
+    with sqlite3.connect(root / "phonote.db") as db:
+        db.executescript("DROP TABLE IF EXISTS lecture_reviews; PRAGMA user_version = 4;")
+    db.close()
+    store = Store(root)
+    try:
+        assert store.lectures.detail(lecture)["events"][0]["review"] is None
+        store.lectures.review(lecture, event, expected_revision=0, thought="补写", passage=None)
+        with sqlite3.connect(store.backup_db()) as snapshot:
+            assert snapshot.execute("SELECT thought FROM lecture_reviews").fetchone()[0] == "补写"
+        snapshot.close()
+        store.lectures.edit(lecture, event, delete=True)
+        assert store.get_note(node)["body_md"] == "原文"
+        assert store._connection.execute("SELECT count(*) FROM lecture_reviews").fetchone()[0] == 0
+    finally:
+        store.close()

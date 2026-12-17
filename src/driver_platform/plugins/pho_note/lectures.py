@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 import uuid
@@ -40,6 +41,13 @@ CREATE TABLE IF NOT EXISTS lecture_events (
     message_id TEXT REFERENCES messages(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_lecture_events ON lecture_events(lecture_id, offset_ms);
+
+CREATE TABLE IF NOT EXISTS lecture_reviews (
+    event_id TEXT PRIMARY KEY REFERENCES lecture_events(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    passage TEXT,
+    thought TEXT NOT NULL
+);
 """
 
 # The app checkpoints every 20 s. Stale clocks are paused at the last
@@ -48,10 +56,12 @@ MAX_SAMPLE_GAP = 90_000
 _SUMMARY = "SELECT l.*, n.name AS note_name FROM lectures l JOIN nodes n ON n.id = l.note_id"
 _EVENT = """
 SELECT e.id, e.offset_ms, e.kind, e.resolved, e.capture_id, e.annotation_id, e.message_id,
+       r.revision, r.passage, r.thought,
        COALESCE(substr(a.body_md, 1, 240), substr(m.body, 1, 240), e.label) AS label
 FROM lecture_events e
 LEFT JOIN annotations a ON a.id = e.annotation_id
 LEFT JOIN messages m ON m.id = e.message_id
+LEFT JOIN lecture_reviews r ON r.event_id = e.id
 """
 
 
@@ -71,7 +81,32 @@ def _sample(row: sqlite3.Row, now: int) -> dict[str, Any]:
 
 
 def _event(row: sqlite3.Row) -> dict[str, Any]:
-    return {**dict(row), "resolved": bool(row["resolved"])}
+    data = dict(row)
+    revision, passage, thought = data.pop("revision"), data.pop("passage"), data.pop("thought")
+    review = None
+    if revision is not None:
+        review = {
+            "revision": revision,
+            "passage": json.loads(passage) if passage else None,
+            "thought": thought,
+        }
+    return {**data, "resolved": bool(row["resolved"]), "review": review}
+
+
+def _write_review(
+    db: sqlite3.Connection,
+    event_id: str,
+    revision: int,
+    passage: dict[str, Any] | None,
+    thought: str,
+) -> dict[str, Any]:
+    db.execute(
+        "INSERT INTO lecture_reviews(event_id, revision, passage, thought) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(event_id) DO UPDATE SET revision=excluded.revision, "
+        "passage=excluded.passage, thought=excluded.thought",
+        (event_id, revision, json.dumps(passage, ensure_ascii=False) if passage else None, thought),
+    )
+    return {"revision": revision, "passage": passage, "thought": thought}
 
 
 def _by_id(db: sqlite3.Connection, lecture_id: str, now: int) -> dict[str, Any]:
@@ -99,6 +134,7 @@ def _add_event(
     message_id: str | None = None,
     *,
     offset_ms: int | None = None,
+    passage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     # A question may refer to an earlier instant. Checkpoint the real clock, not that instant.
     _save_clock(db, lesson, now)
@@ -118,6 +154,8 @@ def _add_event(
             message_id,
         ),
     )
+    if passage is not None:
+        _write_review(db, event_id, 1, passage, "")
     return _event(db.execute(_EVENT + " WHERE e.id = ?", (event_id,)).fetchone())
 
 
@@ -243,6 +281,7 @@ class LectureJournal:
         label: str = "",
         capture_id: str | None = None,
         anchor: dict[str, Any] | None = None,
+        passage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._write() as db:
             now = clock_ms()
@@ -256,7 +295,7 @@ class LectureJournal:
                 if not capture_id:
                     raise InvalidArgumentsError("缺少课堂截图")
                 attached = self._attach(db, lesson["note_id"], capture_id)
-                event = _add_event(db, lesson, now, kind, label, capture_id)
+                event = _add_event(db, lesson, now, kind, label, capture_id, passage=passage)
                 return {**event, "attached": attached}
             if kind not in {"mark", "question"} or (not label and kind == "question"):
                 raise InvalidArgumentsError("请写下想回顾的内容")
@@ -275,15 +314,45 @@ class LectureJournal:
                     if not board or not board["capture_id"]:
                         raise InvalidArgumentsError("请重新选择提问时已有的课堂板书")
                     capture_id = board["capture_id"]
-                return _add_event(db, lesson, now, kind, label, capture_id, offset_ms=offset)
+                return _add_event(
+                    db, lesson, now, kind, label, capture_id, offset_ms=offset, passage=passage
+                )
             latest = db.execute(
                 "SELECT capture_id FROM lecture_events WHERE lecture_id = ? AND kind='capture'"
                 " ORDER BY offset_ms DESC, rowid DESC LIMIT 1",
                 (lecture_id,),
             ).fetchone()
             return _add_event(
-                db, lesson, now, kind, label or "课堂重点", latest[0] if latest else None
+                db,
+                lesson,
+                now,
+                kind,
+                label or "课堂重点",
+                latest[0] if latest else None,
+                passage=passage,
             )
+
+    def review(
+        self,
+        lecture_id: str,
+        event_id: str,
+        *,
+        expected_revision: int,
+        passage: dict[str, Any] | None,
+        thought: str,
+    ) -> dict[str, Any]:
+        """Keep thoughts out of the Markdown source, even for completed lessons."""
+        with self._write() as db:
+            saved = db.execute(
+                "SELECT COALESCE(r.revision, 0) FROM lecture_events e "
+                "LEFT JOIN lecture_reviews r ON r.event_id=e.id WHERE e.lecture_id=? AND e.id=?",
+                (lecture_id, event_id),
+            ).fetchone()
+            if not saved:
+                raise NoteNotFoundError("这节课中找不到该事件")
+            if saved[0] != expected_revision:
+                raise NoteChangedError("这条复习记录已有更新，请重新打开后再保存")
+            return _write_review(db, event_id, expected_revision + 1, passage, thought)
 
     def link(
         self,

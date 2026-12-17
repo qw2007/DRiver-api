@@ -22,7 +22,7 @@ from driver_platform.tools.base import Tool
 
 class PhoNotePlugin(Plugin):
     plugin_id = "pho_note"
-    version = "0.5.1"
+    version = "0.6.0"
     description = "PhoNote 笔记插件：截图缓冲区、自由文件树、Markdown 笔记与 AI 修订"
 
     def __init__(

@@ -36,7 +36,7 @@ from driver_platform.errors import (
 )
 from driver_platform.plugins.pho_note.lectures import LECTURE_SCHEMA, LectureJournal
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: 建库脚本。``user_version`` 是迁移版本号，P1 起每加一版就在这里追加一段。
 _SCHEMA = """
